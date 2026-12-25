@@ -1,0 +1,10 @@
+// A value for the tests that counts how often one of its kind is dropped.
+global count: i32 = 0
+
+export class Tracked {
+    id: i32
+    fn init(self, id: i32) { self.id = id }
+    fn drop(self) { count++ }
+}
+
+export fn dropped() -> i32 { return count }
