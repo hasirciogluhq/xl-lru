@@ -1,0 +1,2 @@
+// xl-lru: a cache with a size and a time limit.
+export { LruCache, LruIter, LruStats } from "lru"

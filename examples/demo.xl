@@ -1,0 +1,21 @@
+// The examples of README.md; test/demo.out holds what this prints.
+from "std" import println, String
+from "../index" import LruCache
+
+fn show(name: str, cache: *LruCache<String, i32>) {
+    local key = String(name)
+    local found = cache.get(&key)
+    if found.isSome() { println("{} is {}", name, *found.unwrap()) } else { println("{} is gone", name) }
+}
+
+@entry fn main() -> i32 {
+    local ages = LruCache<String, i32>(2)
+    ages.put(String("ada"), 36)
+    ages.put(String("alan"), 41)
+    show("ada", &ages)
+    ages.put(String("grace"), 85)       // alan was used longest ago
+    show("alan", &ages)
+    for entry in ages.iter() { println("{}: {}", entry.0, *entry.1) }
+    println("{} hit, {} miss, {} evicted", ages.stats.hits, ages.stats.misses, ages.stats.evictions)
+    return 0
+}

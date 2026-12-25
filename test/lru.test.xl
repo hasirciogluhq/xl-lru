@@ -1,0 +1,180 @@
+// Unit tests: the order, the limits, the clock and the ownership of the entries.
+from "std" import Option, String, Vec, Xoshiro256, fmtAppend, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse
+from "../index" import LruCache
+from "tracked" import Tracked, dropped
+
+global clock: i64 = 0
+
+fn testClock() -> i64 { return clock }
+
+fn key(i: i32) -> String {
+    local s = String("k")
+    fmtAppend(&s, "{}", i)
+    return s
+}
+
+/// The keys, the newest first.
+fn order(cache: *LruCache<String, i32>) -> String {
+    local out = String()
+    for entry in cache.iter() { out.append(entry.0) }
+    return out
+}
+
+fn filled(capacity: usize, count: i32) -> LruCache<String, i32> {
+    local cache = LruCache<String, i32>(capacity)
+    for i in 0..count { cache.put(key(i), i) }
+    return cache
+}
+
+fn evicting(t: *T) {
+    local cache = filled(3, 3)
+    expectTrue(t, order(&cache).equals("k2k1k0"))
+    expectEq(t, *cache.get(&key(0)).unwrap(), 0)
+    cache.put(key(3), 3)
+    expectTrue(t, order(&cache).equals("k3k0k2"))
+    expectFalse(t, cache.contains(&key(1)))
+    expectEq(t, cache.stats.evictions as i64, 1)
+    expectEq(t, cache.length() as i64, 3)
+}
+
+fn replacing(t: *T) {
+    local cache = filled(3, 3)
+    cache.put(key(0), 10)
+    expectTrue(t, order(&cache).equals("k0k2k1"))
+    expectEq(t, *cache.peek(&key(0)).unwrap(), 10)
+    expectEq(t, cache.stats.evictions as i64, 0)
+    *cache.get(&key(1)).unwrap() += 5
+    expectEq(t, *cache.peek(&key(1)).unwrap(), 6)
+}
+
+fn peeking(t: *T) {
+    local cache = filled(2, 2)
+    expectTrue(t, cache.peek(&key(0)).isSome())
+    expectTrue(t, cache.contains(&key(0)))
+    expectTrue(t, order(&cache).equals("k1k0"))
+    expectEq(t, cache.stats.hits as i64, 0)
+    cache.get(&key(0))
+    cache.get(&key(7))
+    expectEq(t, cache.stats.hits as i64, 1)
+    expectEq(t, cache.stats.misses as i64, 1)
+}
+
+fn removing(t: *T) {
+    local cache = filled(4, 4)
+    expectEq(t, cache.remove(&key(2)).unwrap(), 2)
+    expectTrue(t, cache.remove(&key(2)).isNone())
+    expectTrue(t, order(&cache).equals("k3k1k0"))
+    local oldest = cache.popOldest().unwrap()
+    expectTrue(t, oldest.0.equals("k0"))
+    expectEq(t, oldest.1, 0)
+    expectEq(t, cache.remove(&key(3)).unwrap(), 3)
+    expectEq(t, cache.remove(&key(1)).unwrap(), 1)
+    expectTrue(t, cache.isEmpty())
+    expectTrue(t, cache.popOldest().isNone())
+    cache.put(key(9), 9)
+    expectTrue(t, order(&cache).equals("k9"))
+}
+
+fn expiring(t: *T) {
+    clock = 1000
+    local cache = LruCache<String, i32>(10, 100)
+    cache.now = testClock
+    cache.put(key(0), 0)
+    cache.putFor(key(1), 1, 500)
+    cache.putFor(key(2), 2, 0)
+    clock = 1099
+    expectTrue(t, cache.get(&key(0)).isSome())
+    clock = 1100
+    expectTrue(t, order(&cache).equals("k2k1"))
+    expectEq(t, cache.length() as i64, 3)
+    expectTrue(t, cache.get(&key(0)).isNone())
+    expectEq(t, cache.length() as i64, 2)
+    clock = 5000
+    expectEq(t, cache.prune() as i64, 1)
+    expectEq(t, cache.stats.expirations as i64, 2)
+    expectEq(t, cache.stats.evictions as i64, 0)
+    expectTrue(t, cache.contains(&key(2)))
+    // A new value starts a new time.
+    cache.put(key(3), 3)
+    clock = 5090
+    cache.put(key(3), 4)
+    clock = 5150
+    expectTrue(t, cache.contains(&key(3)))
+}
+
+fn resizing(t: *T) {
+    local cache = filled(5, 5)
+    cache.resize(2)
+    expectTrue(t, order(&cache).equals("k4k3"))
+    cache.resize(3)
+    cache.put(key(5), 5)
+    expectEq(t, cache.length() as i64, 3)
+    local none = filled(0, 3)
+    expectTrue(t, none.isEmpty())
+}
+
+/// Every value is dropped exactly once, whichever way it leaves.
+fn owning(t: *T) {
+    {
+        local cache = LruCache<String, Tracked>(3)
+        for i in 0..5 { cache.put(key(i), Tracked(i)) }
+        expectEq(t, dropped(), 2)
+        cache.put(key(4), Tracked(40))
+        expectEq(t, dropped(), 3)
+        {
+            local taken = cache.remove(&key(3)).unwrap()
+            expectEq(t, taken.id, 3)
+            expectEq(t, dropped(), 3)
+        }
+        expectEq(t, dropped(), 4)
+        { local pair = cache.popOldest().unwrap() }
+        expectEq(t, dropped(), 5)
+    }
+    expectEq(t, dropped(), 6)
+}
+
+/// Against a plain list that does the same slowly.
+fn model(t: *T) {
+    local cache = LruCache<String, i32>(50)
+    local list = Vec<i32>()                     // the keys, the oldest first
+    local random = Xoshiro256(1)
+    local wrong = 0
+    for step in 0..20000 {
+        local k = random.below(120) as i32
+        local at: i64 = -1
+        for x, i in list { if *x == k { at = i as i64 } }
+        if at >= 0 { list.remove(at as usize) }
+        switch random.below(4) {
+            case 0 { if cache.remove(&key(k)).isSome() != (at >= 0) { wrong++ } }
+            case 1, 2 {
+                if cache.get(&key(k)).isSome() != (at >= 0) { wrong++ }
+                if at >= 0 { list.push(k) }
+            }
+            default {
+                cache.put(key(k), k)
+                if list.length() == 50 { list.remove(0) }
+                list.push(k)
+            }
+        }
+        if cache.length() != list.length() { wrong++ }
+    }
+    expectEq(t, wrong, 0)
+    for k in list {
+        local oldest = cache.popOldest().unwrap()
+        expectEq(t, oldest.1, *k)
+    }
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "the least recently used goes first", evicting)
+    test(&s, "replacing a value", replacing)
+    test(&s, "peek changes nothing", peeking)
+    test(&s, "removing", removing)
+    test(&s, "time limits", expiring)
+    test(&s, "changing the capacity", resizing)
+    test(&s, "ownership", owning)
+    test(&s, "against a plain list", model)
+    return suiteRun(&s)
+}

@@ -1,0 +1,277 @@
+// A cache that holds a limited number of entries and drops the least recently used one first.
+//
+// The entries stand in two structures at once: a doubly linked list in order of use, and a hash table with chained buckets. So
+// every operation on one key takes constant time, and an entry never moves in memory.
+from "std" import Option, Vec, free, randomU64, sysClockNanos
+
+class Entry<K, V> {
+    key: K
+    value: V
+    hash: u64
+    expires: i64                // in milliseconds of the cache's clock, FOREVER for none
+    newer: *Entry<K, V>         // the list
+    older: *Entry<K, V>
+    chain: *Entry<K, V>         // the next one in the same bucket
+
+    fn init(self, key: K, value: V, hash: u64, expires: i64) {
+        self.key = key
+        self.value = value
+        self.hash = hash
+        self.expires = expires
+        self.newer = nil
+        self.older = nil
+        self.chain = nil
+    }
+}
+
+/// Moves the key and the value out of a detached entry and frees the rest of it.
+fn taken<K, V>(entry: *Entry<K, V>) -> (K, V) {
+    local key = __builtin_read(&entry.key)
+    local value = __builtin_read(&entry.value)
+    free(entry as *void)
+    return (key, value)
+}
+
+const FOREVER: i64 = 9223372036854775807
+const FIRST_BUCKETS: usize = 16
+
+fn monotonicMs() -> i64 {
+    return sysClockNanos() / 1000000
+}
+
+/// What a cache has done so far.
+export struct LruStats {
+    hits: u64
+    misses: u64
+    evictions: u64              // entries dropped to make room
+    expirations: u64            // entries dropped because their time was over
+}
+
+/// `K` implements `HashKey` of std, as `String` does. The cache owns its keys and values. It has no lock: guard it with a `Mutex`
+/// when several threads use it.
+export class LruCache<K, V> {
+    capacity: usize
+    ttlMs: i64                  // how long an entry stays without `putFor`; 0 for no limit
+    stats: LruStats
+    now: fn() -> i64            // the clock, in milliseconds; a test can put its own here
+    buckets: Vec<*Entry<K, V>>  // a power of two
+    newest: *Entry<K, V>
+    oldest: *Entry<K, V>
+    count: usize
+    seed: u64
+
+    fn init(self, capacity: usize) {
+        self.setUp(capacity, 0)
+    }
+
+    /// With entries that go after `ttlMs` milliseconds.
+    fn init(self, capacity: usize, ttlMs: i64) {
+        self.setUp(capacity, ttlMs)
+    }
+
+    fn drop(self) {
+        self.clear()
+    }
+
+    fn setUp(self, capacity: usize, ttlMs: i64) {
+        self.capacity = capacity
+        self.ttlMs = ttlMs
+        self.stats = LruStats { hits: 0, misses: 0, evictions: 0, expirations: 0 }
+        self.now = monotonicMs
+        self.buckets = Vec<*Entry<K, V>>()
+        for i in 0..FIRST_BUCKETS { self.buckets.push(nil) }
+        self.newest = nil
+        self.oldest = nil
+        self.count = 0
+        self.seed = randomU64()
+    }
+
+    /// How many entries it holds; ones whose time is over count until they are met or pruned.
+    fn length(self) -> usize { return self.count }
+
+    fn isEmpty(self) -> bool { return self.count == 0 }
+
+    /// Stores `value` under `key` as the newest entry, in place of the one that was there. The oldest entry goes when the cache is
+    /// full. With a capacity of 0 nothing is kept.
+    fn put(self, key: K, value: V) {
+        self.putFor(key, value, self.ttlMs)
+    }
+
+    /// `put` for an entry with a time limit of its own; 0 for none.
+    fn putFor(self, key: K, value: V, ttlMs: i64) {
+        self.discard(self.find(&key))
+        if self.capacity == 0 { return }
+        while self.count >= self.capacity {
+            self.discard(self.oldest)
+            self.stats.evictions++
+        }
+        if self.count >= self.buckets.length() { self.grow() }
+        local hash = key.hashKey(self.seed)
+        local entry = new Entry<K, V>(key, value, hash, ttlMs > 0 ? self.now() + ttlMs : FOREVER)
+        self.enter(entry)
+        self.lead(entry)
+        self.count++
+    }
+
+    /// The value under `key`, which becomes the newest entry. The pointer is good until the entry is replaced or dropped.
+    fn get(self, key: *K) -> Option<*V> {
+        local entry = self.live(key)
+        if entry == nil {
+            self.stats.misses++
+            return Option.None
+        }
+        self.stats.hits++
+        self.unlink(entry)
+        self.lead(entry)
+        return Option.Some(&entry.value)
+    }
+
+    /// `get` that changes neither the order nor the statistics.
+    fn peek(self, key: *K) -> Option<*V> {
+        local entry = self.live(key)
+        if entry == nil { return Option.None }
+        return Option.Some(&entry.value)
+    }
+
+    fn contains(self, key: *K) -> bool {
+        return self.live(key) != nil
+    }
+
+    /// Takes the value under `key` out of the cache.
+    fn remove(self, key: *K) -> Option<V> {
+        local entry = self.live(key)
+        if entry == nil { return Option.None }
+        self.detach(entry)
+        local (gone, value) = taken(entry)
+        return Option.Some(value)
+    }
+
+    /// Takes the least recently used entry out of the cache.
+    fn popOldest(self) -> Option<(K, V)> {
+        self.prune()
+        local entry = self.oldest
+        if entry == nil { return Option.None }
+        self.detach(entry)
+        return Option.Some(taken(entry))
+    }
+
+    /// Drops the entries whose time is over and says how many. They are dropped when they are met anyway; this frees the memory of
+    /// those nobody asks for.
+    fn prune(self) -> usize {
+        local before = self.count
+        local now = self.now()
+        local entry = self.oldest
+        while entry != nil {
+            local newer = entry.newer
+            if entry.expires <= now { self.expire(entry) }
+            entry = newer
+        }
+        return before - self.count
+    }
+
+    /// Changes how many entries fit, dropping the oldest that no longer do.
+    fn resize(self, capacity: usize) {
+        self.capacity = capacity
+        while self.count > capacity {
+            self.discard(self.oldest)
+            self.stats.evictions++
+        }
+    }
+
+    fn clear(self) {
+        while self.oldest != nil { self.discard(self.oldest) }
+    }
+
+    /// The entries as `(*K, *V)`, the newest first: `for entry in cache.iter()`. Do not change the cache meanwhile.
+    fn iter(self) -> LruIter<K, V> {
+        return LruIter<K, V> { at: self.newest, now: self.now() }
+    }
+
+    fn bucketOf(self, hash: u64) -> usize {
+        return hash as usize & (self.buckets.length() - 1)
+    }
+
+    fn find(self, key: *K) -> *Entry<K, V> {
+        local hash = key.hashKey(self.seed)
+        local entry = *self.buckets.get(self.bucketOf(hash))
+        while entry != nil && !(entry.hash == hash && key.equalsKey(&entry.key as *void)) { entry = entry.chain }
+        return entry
+    }
+
+    /// `find` without an entry whose time is over, which goes at once.
+    fn live(self, key: *K) -> *Entry<K, V> {
+        local entry = self.find(key)
+        if entry != nil && entry.expires != FOREVER && entry.expires <= self.now() {
+            self.expire(entry)
+            return nil
+        }
+        return entry
+    }
+
+    fn expire(self, entry: *Entry<K, V>) {
+        self.discard(entry)
+        self.stats.expirations++
+    }
+
+    /// Puts `entry` into its bucket.
+    fn enter(self, entry: *Entry<K, V>) {
+        local bucket = self.buckets.get(self.bucketOf(entry.hash))
+        entry.chain = *bucket
+        *bucket = entry
+    }
+
+    /// Makes `entry`, which is not in the list, the newest.
+    fn lead(self, entry: *Entry<K, V>) {
+        entry.newer = nil
+        entry.older = self.newest
+        if self.newest != nil { self.newest.newer = entry } else { self.oldest = entry }
+        self.newest = entry
+    }
+
+    fn unlink(self, entry: *Entry<K, V>) {
+        if entry.newer != nil { entry.newer.older = entry.older } else { self.newest = entry.older }
+        if entry.older != nil { entry.older.newer = entry.newer } else { self.oldest = entry.newer }
+    }
+
+    /// Takes `entry` out of the list and its bucket, but does not free it.
+    fn detach(self, entry: *Entry<K, V>) {
+        self.unlink(entry)
+        local link = self.buckets.get(self.bucketOf(entry.hash))
+        while *link != entry { link = &(*link).chain }
+        *link = entry.chain
+        self.count--
+    }
+
+    fn discard(self, entry: *Entry<K, V>) {
+        if entry == nil { return }
+        self.detach(entry)
+        delete entry
+    }
+
+    fn grow(self) {
+        for i in 0..self.buckets.length() {
+            *self.buckets.get(i) = nil
+            self.buckets.push(nil)
+        }
+        local entry = self.newest
+        while entry != nil {
+            self.enter(entry)
+            entry = entry.older
+        }
+    }
+}
+
+export struct LruIter<K, V> {
+    at: *Entry<K, V>
+    now: i64
+}
+
+impl<K, V> LruIter<K, V> {
+    fn next(self: *LruIter<K, V>) -> Option<(*K, *V)> {
+        while self.at != nil && self.at.expires <= self.now { self.at = self.at.older }
+        local entry = self.at
+        if entry == nil { return Option.None }
+        self.at = entry.older
+        return Option.Some((&entry.key, &entry.value))
+    }
+}
