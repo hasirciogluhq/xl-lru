@@ -1,6 +1,6 @@
 // The examples of README.md; test/demo.out holds what this prints.
 from "std" import println, String
-from "../index" import LruCache
+from "../src/index" import LruCache
 
 fn show(name: str, cache: *LruCache<String, i32>) {
     local key = String(name)

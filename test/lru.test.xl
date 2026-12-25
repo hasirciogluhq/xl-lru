@@ -1,6 +1,6 @@
 // Unit tests: the order, the limits, the clock and the ownership of the entries.
 from "std" import Option, String, Vec, Xoshiro256, fmtAppend, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse
-from "../index" import LruCache
+from "../src/index" import LruCache
 from "tracked" import Tracked, dropped
 
 global clock: i64 = 0
