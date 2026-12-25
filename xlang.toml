@@ -1,5 +1,6 @@
 [package]
 name = "xl-lru"
 description = "An in-memory cache with a size and a time limit"
+root = "src"
 
 [dependencies]
